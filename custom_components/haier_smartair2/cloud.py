@@ -184,6 +184,13 @@ class HaierCloudClient:
                             "online": (d.get("status") or {}).get("online"),
                         }
                     )
+        if not out:
+            _LOGGER.warning(
+                "get_userDevlist returned 0 devices (retCode=%s, retInfo=%s, keys=%s)",
+                data.get("retCode") if isinstance(data, dict) else None,
+                data.get("retInfo") if isinstance(data, dict) else None,
+                list(data.keys()) if isinstance(data, dict) else type(data).__name__,
+            )
         return out
 
     def _master_gw_blocking(self) -> int:

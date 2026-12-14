@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers import device_registry as dr
 
 from .cloud import CloudAuthError, HaierCloudClient
 from .codec import codec_for_type
@@ -18,6 +19,7 @@ from .const import (
     CONF_REGION,
     CONF_USERNAME,
     DEFAULT_REGION,
+    DOMAIN,
     PLATFORMS,
     REGIONS,
     generate_client_id,
@@ -75,18 +77,50 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaierConfigEntry) -> boo
             entry, data={**entry.data, CONF_CLIENT_ID: client_id}
         )
 
-    cloud = HaierCloudClient(
-        hass, entry.data[CONF_USERNAME], entry.data[CONF_PASSWORD], gateway, client_id
-    )
-    try:
-        devices = await cloud.async_get_devices()
-    except CloudAuthError as err:
-        raise ConfigEntryNotReady(f"Haier login failed: {err}") from err
-    except Exception as err:  # noqa: BLE001
-        raise ConfigEntryNotReady(f"Haier device list failed: {err}") from err
+    reg = dr.async_get(hass)
+    reg_entries = dr.async_entries_for_config_entry(reg, entry.entry_id)
 
-    if not devices:
-        _LOGGER.warning("Haier: no devices returned by the account")
+    def _cached_devices() -> list[dict]:
+        found: list[dict] = []
+        for dev_entry in reg_entries:
+            for ident_domain, ident_id in dev_entry.identifiers:
+                if ident_domain == DOMAIN and ident_id:
+                    found.append(
+                        {
+                            "id": ident_id.upper(),
+                            "name": dev_entry.name_by_user or dev_entry.name or ident_id,
+                            "type": None,
+                            "online": None,
+                        }
+                    )
+                    break
+        return found
+
+    if local_map:
+        cached_by_id = {d["id"]: d for d in _cached_devices()}
+        devices = [
+            cached_by_id.get(devid, {"id": devid, "name": devid, "type": None, "online": None})
+            for devid in local_map
+        ]
+        cloud = None
+        _LOGGER.info("Haier: using direct local TCP mode for %d device(s)", len(devices))
+    else:
+        cloud = HaierCloudClient(
+            hass, entry.data[CONF_USERNAME], entry.data[CONF_PASSWORD], gateway, client_id
+        )
+        try:
+            devices = await cloud.async_get_devices()
+        except CloudAuthError as err:
+            raise ConfigEntryNotReady(f"Haier login failed: {err}") from err
+        except Exception as err:  # noqa: BLE001
+            raise ConfigEntryNotReady(f"Haier device list failed: {err}") from err
+
+        if not devices:
+            _LOGGER.warning("Haier: no devices returned by the account")
+            cached = _cached_devices()
+            if cached:
+                devices = cached
+                _LOGGER.warning("Haier: using %d cached device(s) from device registry", len(devices))
 
     data = HaierData(cloud=cloud)
     any_cloud = False
@@ -103,29 +137,51 @@ async def async_setup_entry(hass: HomeAssistant, entry: HaierConfigEntry) -> boo
                 await local.async_start()
                 await local.async_poll(devid)
             except Exception as err:  # noqa: BLE001
-                _LOGGER.warning("Haier local %s (%s) failed, falling back to cloud: %s",
-                                name, local_map[devid], err)
-                cloud.register_device(devid)
-                any_cloud = True
-                coord = HaierCoordinator(hass, cloud, codec, devid, name, via_cloud=True)
+                if cloud is None:
+                    _LOGGER.warning(
+                        "Haier local %s (%s) offline at startup (%s); scheduling background reconnect",
+                        name,
+                        local_map[devid],
+                        err,
+                    )
+                    data.local_clients.append(local)
+                    local._schedule_reconnect()
+                    coord = HaierCoordinator(hass, local, codec, devid, name, via_cloud=False)
+                else:
+                    _LOGGER.warning(
+                        "Haier local %s (%s) failed, falling back to cloud: %s",
+                        name,
+                        local_map[devid],
+                        err,
+                    )
+                    cloud.register_device(devid)
+                    any_cloud = True
+                    coord = HaierCoordinator(hass, cloud, codec, devid, name, via_cloud=True)
             else:
                 data.local_clients.append(local)
                 coord = HaierCoordinator(hass, local, codec, devid, name, via_cloud=False)
         else:
+            assert cloud is not None
             cloud.register_device(devid)
             any_cloud = True
             coord = HaierCoordinator(hass, cloud, codec, devid, name, via_cloud=True)
         data.coordinators.append(coord)
 
-    if any_cloud:
+    if any_cloud and cloud is not None:
         try:
             await cloud.async_start()
         except Exception as err:  # noqa: BLE001
             raise ConfigEntryNotReady(f"Haier cloud connect failed: {err}") from err
 
-    # first refresh (best-effort; entities go unavailable if a device is silent)
+    # first refresh (best-effort; entities stay unavailable if a local device is temporarily offline)
     for coord in data.coordinators:
-        await coord.async_config_entry_first_refresh()
+        if coord.transport.is_online(coord.devid):
+            try:
+                await coord.async_config_entry_first_refresh()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Haier initial refresh failed for %s: %s", coord.dev_name, err)
+        else:
+            _LOGGER.warning("Haier %s is offline at startup; entities will update on reconnect", coord.dev_name)
 
     entry.runtime_data = data
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
